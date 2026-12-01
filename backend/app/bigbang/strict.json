@@ -1,0 +1,31 @@
+{
+  "$schema": "bigbang.config.schema.json",
+  "version": "1.1.0",
+  "preset": "strict",
+  "description": "Enterprise-grade: all rules enforced, strict limits, full process",
+  "rules": {
+    "solid-principles": true,
+    "yagni": true,
+    "design-patterns": true,
+    "file-size-limit": { "enabled": true, "maxLines": 150, "warnAt": 120 },
+    "folder-structure": { "enabled": true, "maxFilesPerDir": 3 },
+    "naming-conventions": true,
+    "documentation": true,
+    "shareability": true,
+    "single-responsibility": true,
+    "conventional-commits": true,
+    "testing": { "enabled": true, "coverageThreshold": 90, "requireUnitTests": true, "requireIntegrationTests": true },
+    "security": true,
+    "error-handling": true,
+    "performance": true,
+    "dependency-rules": true,
+    "git-workflow": { "enabled": true, "maxPrLines": 200, "branchNaming": "feat|fix|chore/description" },
+    "changelog": true,
+    "api-design": true,
+    "database": true,
+    "logging-observability": true,
+    "docker": true,
+    "type-safety": true,
+    "code-review": true
+  }
+}

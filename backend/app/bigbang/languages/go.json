@@ -1,0 +1,33 @@
+{
+  "language": "go",
+  "label": "Go",
+  "formatter": "gofmt or gofumpt",
+  "linter": "golangci-lint",
+  "typeSystem": "built-in",
+  "naming": {
+    "files": "snake_case.go",
+    "variables": "camelCase (exported = PascalCase)",
+    "functions": "PascalCase for exported, camelCase for private",
+    "classes": "struct PascalCase",
+    "constants": "PascalCase (idiomatic Go)",
+    "booleans": "is|has|should|can prefix"
+  },
+  "testing": {
+    "framework": "go test + testify",
+    "filePattern": "*_test.go",
+    "coverageTool": "go test -cover"
+  },
+  "typeSafety": {
+    "strictMode": "built-in",
+    "noAny": "avoid interface{}",
+    "noTypeAssertions": "use type switches when possible",
+    "preferUnknown": "not applicable",
+    "explicitReturnTypes": "required by compiler"
+  },
+  "formatting": {
+    "gofmt": true,
+    "lineLength": "no explicit limit (gofmt standard)",
+    "tabIndent": true
+  },
+  "filterRules": ["type-safety", "docker"]
+}

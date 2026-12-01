@@ -1,0 +1,31 @@
+{
+  "$schema": "bigbang.config.schema.json",
+  "version": "1.1.0",
+  "preset": "prototype",
+  "description": "Fast/loose: skip heavy process rules, focus on code quality essentials",
+  "rules": {
+    "solid-principles": true,
+    "yagni": true,
+    "design-patterns": false,
+    "file-size-limit": { "enabled": true, "maxLines": 300, "warnAt": 250 },
+    "folder-structure": { "enabled": false, "maxFilesPerDir": 5 },
+    "naming-conventions": true,
+    "documentation": false,
+    "shareability": true,
+    "single-responsibility": true,
+    "conventional-commits": false,
+    "testing": { "enabled": false, "coverageThreshold": 0, "requireUnitTests": false, "requireIntegrationTests": false },
+    "security": true,
+    "error-handling": true,
+    "performance": false,
+    "dependency-rules": true,
+    "git-workflow": { "enabled": false, "maxPrLines": 500, "branchNaming": "any" },
+    "changelog": false,
+    "api-design": false,
+    "database": false,
+    "logging-observability": false,
+    "docker": false,
+    "type-safety": true,
+    "code-review": false
+  }
+}

@@ -1,0 +1,34 @@
+{
+  "language": "javascript",
+  "label": "JavaScript / TypeScript",
+  "formatter": "prettier",
+  "linter": "eslint",
+  "typeSystem": "typescript",
+  "naming": {
+    "files": "kebab-case for config, PascalCase for components, camelCase for utilities",
+    "variables": "camelCase",
+    "functions": "camelCase",
+    "classes": "PascalCase",
+    "constants": "UPPER_SNAKE_CASE",
+    "booleans": "is|has|should|can prefix"
+  },
+  "testing": {
+    "framework": "vitest or jest",
+    "filePattern": "*.test.ts or *.spec.ts",
+    "coverageTool": "vitest --coverage or jest --coverage"
+  },
+  "typeSafety": {
+    "strictMode": true,
+    "noAny": true,
+    "noTypeAssertions": true,
+    "preferUnknown": true,
+    "explicitReturnTypes": true
+  },
+  "formatting": {
+    "semicolons": true,
+    "singleQuotes": true,
+    "trailingComma": "all",
+    "printWidth": 100
+  },
+  "filterRules": ["docker", "database"]
+}

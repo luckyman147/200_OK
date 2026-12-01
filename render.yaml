@@ -1,0 +1,24 @@
+# Render Blueprint: the single hosted backend. Secrets are set in the Render dashboard (sync: false),
+# never committed. The desktop app only needs this service's public URL.
+services:
+  - type: web
+    name: council-api
+    runtime: python
+    region: frankfurt          # closest to the Supabase project (eu-west-1)
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.team.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.7
+      - key: SUPABASE_URL
+        value: https://uukvtugopoiglrksbqpe.supabase.co
+      - key: SUPABASE_PUBLISHABLE_KEY
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: SUPABASE_STORAGE_BUCKET
+        value: files

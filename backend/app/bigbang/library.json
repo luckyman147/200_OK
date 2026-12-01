@@ -1,0 +1,31 @@
+{
+  "$schema": "bigbang.config.schema.json",
+  "version": "1.1.0",
+  "preset": "library",
+  "description": "Public package: focus on API surface, docs, backward compat, skip infra/deploy rules",
+  "rules": {
+    "solid-principles": true,
+    "yagni": true,
+    "design-patterns": true,
+    "file-size-limit": { "enabled": true, "maxLines": 200, "warnAt": 170 },
+    "folder-structure": { "enabled": true, "maxFilesPerDir": 4 },
+    "naming-conventions": true,
+    "documentation": true,
+    "shareability": true,
+    "single-responsibility": true,
+    "conventional-commits": true,
+    "testing": { "enabled": true, "coverageThreshold": 90, "requireUnitTests": true, "requireIntegrationTests": false },
+    "security": true,
+    "error-handling": true,
+    "performance": true,
+    "dependency-rules": true,
+    "git-workflow": { "enabled": true, "maxPrLines": 300, "branchNaming": "feat|fix|chore/description" },
+    "changelog": true,
+    "api-design": true,
+    "database": false,
+    "logging-observability": false,
+    "docker": false,
+    "type-safety": true,
+    "code-review": true
+  }
+}

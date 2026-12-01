@@ -1,0 +1,33 @@
+{
+  "language": "python",
+  "label": "Python",
+  "formatter": "ruff format",
+  "linter": "ruff check",
+  "typeSystem": "mypy or pyright",
+  "naming": {
+    "files": "snake_case.py",
+    "variables": "snake_case",
+    "functions": "snake_case",
+    "classes": "PascalCase",
+    "constants": "UPPER_SNAKE_CASE",
+    "booleans": "is|has|should|can prefix"
+  },
+  "testing": {
+    "framework": "pytest",
+    "filePattern": "test_*.py or *_test.py",
+    "coverageTool": "pytest --cov"
+  },
+  "typeSafety": {
+    "strictMode": true,
+    "noAny": "use type hints everywhere",
+    "noImplicitAny": true,
+    "preferUnknown": "use Any only when truly untyped",
+    "explicitReturnTypes": "function return annotations required"
+  },
+  "formatting": {
+    "lineLength": 88,
+    "quoteStyle": "double",
+    "sortImports": true
+  },
+  "filterRules": ["docker", "database", "api-design"]
+}

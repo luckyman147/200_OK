@@ -1,0 +1,33 @@
+{
+  "language": "rust",
+  "label": "Rust",
+  "formatter": "rustfmt",
+  "linter": "clippy",
+  "typeSystem": "built-in (strict by default)",
+  "naming": {
+    "files": "snake_case.rs",
+    "variables": "snake_case",
+    "functions": "snake_case",
+    "classes": "PascalCase (structs/enums)",
+    "constants": "SCREAMING_SNAKE_CASE",
+    "booleans": "is|has|should|can prefix"
+  },
+  "testing": {
+    "framework": "built-in #[test]",
+    "filePattern": "test modules inside source files or tests/",
+    "coverageTool": "cargo-tarpaulin or cargo-llvm-cov"
+  },
+  "typeSafety": {
+    "strictMode": "built-in (compiler enforces)",
+    "noUnsafe": "avoid unsafe blocks unless absolutely necessary",
+    "noAny": "not applicable (no any type)",
+    "preferUnknown": "not applicable",
+    "explicitReturnTypes": "required for all function signatures"
+  },
+  "formatting": {
+    "maxWidth": 100,
+    "tabSpaces": 4,
+    "importGranularity": "crate"
+  },
+  "filterRules": ["type-safety", "docker"]
+}
