@@ -10,7 +10,7 @@ from typing import Optional
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
 
 router = APIRouter(prefix="/remote")
@@ -96,14 +96,17 @@ def _refresh() -> bool:
     return True
 
 
-def request(method: str, path: str, *, json_body=None, params=None) -> httpx.Response:
+def request(method: str, path: str, *, json_body=None, params=None, content=None, content_type=None) -> httpx.Response:
     """Call the team server as the signed-in user; refresh the access token once if it expired."""
     if not _access["token"] and not _refresh():
         raise RemoteError(401, "Not signed in")
     for attempt in (0, 1):
         try:
-            r = httpx.request(method, base_url() + path, json=json_body, params=params, timeout=30,
-                              headers={"Authorization": f"Bearer {_access['token']}"})
+            headers = {"Authorization": f"Bearer {_access['token']}"}
+            if content_type:
+                headers["Content-Type"] = content_type
+            r = httpx.request(method, base_url() + path, json=json_body, content=content, params=params,
+                              timeout=120 if content is not None or method == "GET" else 30, headers=headers)
         except httpx.HTTPError:
             raise RemoteError(502, "Cannot reach the team server")
         if r.status_code == 401 and attempt == 0 and _refresh():
@@ -156,17 +159,24 @@ def status():
 async def team(path: str, request_: Request):
     if ".." in path or path.startswith(("/", "\\")) or "@" in path or "?" in path:
         raise HTTPException(400, "Bad path")
-    body = None
+    body, raw, ctype = None, None, None
     if request_.method == "POST":
-        try:
-            body = await request_.json()
-        except Exception:
-            body = None
+        ctype = request_.headers.get("content-type", "")
+        if ctype.startswith("application/json"):
+            try:
+                body = await request_.json()
+            except Exception:
+                body = None
+        else:
+            raw = await request_.body()  # a file upload: pass the bytes through untouched
     try:
-        r = request(request_.method, "/team/" + path, json_body=body, params=dict(request_.query_params))
+        r = request(request_.method, "/team/" + path, json_body=body, params=dict(request_.query_params),
+                    content=raw, content_type=ctype if raw is not None else None)
     except RemoteError as e:
         raise HTTPException(e.status, e.detail)
-    try:
+    if r.headers.get("content-type", "").startswith("application/json"):
         return JSONResponse(r.json(), status_code=r.status_code)
-    except Exception:
-        return JSONResponse({"detail": "Unexpected reply from the team server"}, status_code=502)
+    if r.status_code < 400:  # a file download
+        keep = {k: v for k, v in r.headers.items() if k.lower() in ("content-disposition", "x-content-type-options")}
+        return Response(r.content, status_code=r.status_code, media_type=r.headers.get("content-type"), headers=keep)
+    return JSONResponse({"detail": "Unexpected reply from the team server"}, status_code=502)

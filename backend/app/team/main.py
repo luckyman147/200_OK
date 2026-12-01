@@ -4,12 +4,16 @@ from __future__ import annotations
 from typing import Literal
 
 import psycopg.errors
-from fastapi import APIRouter, Depends, FastAPI
+from fastapi import APIRouter, Depends, FastAPI, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from . import accounts, service
+import uuid
+from urllib.parse import quote
+
+from . import accounts, service, storage
 from .auth import current_user
 from .db import get_conn
 from .service import TeamError
@@ -92,6 +96,70 @@ def my_invites(u=Depends(current_user), conn=Depends(get_conn)):
 @router.post("/invites/{invite_id}/respond")
 def respond(invite_id: str, b: RespondIn, u=Depends(current_user), conn=Depends(get_conn)):
     return service.respond_to_invite(conn, u["id"], invite_id, b.accept)
+
+
+class ShareIn(BaseModel):
+    to_user_ids: list[str] = Field(max_length=service.MAX_RECIPIENTS)
+    message: str | None = Field(default=None, max_length=300)
+
+
+@router.post("/workspaces/{ws}/files")
+async def upload_file(ws: str, name: str, request: Request, u=Depends(current_user), conn=Depends(get_conn)):
+    """Raw request body = the file bytes (name in the query). Capped at MAX_FILE_BYTES."""
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > service.MAX_FILE_BYTES:
+        raise service.TeamError(413, "File is too large (25 MB maximum)")
+    chunks, total = [], 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > service.MAX_FILE_BYTES:
+            raise service.TeamError(413, "File is too large (25 MB maximum)")
+        chunks.append(chunk)
+    data = b"".join(chunks)
+    if not data:
+        raise service.TeamError(422, "The file is empty")
+    mime = request.headers.get("content-type", "application/octet-stream")
+    path = f"{ws}/{uuid.uuid4()}"
+    rec = await run_in_threadpool(service.create_file, conn, u["id"], ws, name, len(data), mime, path)  # checks access first
+    try:
+        await run_in_threadpool(storage.put, path, data, mime)
+    except Exception:
+        conn.rollback()
+        raise
+    return rec
+
+
+@router.get("/workspaces/{ws}/files")
+def list_files(ws: str, u=Depends(current_user), conn=Depends(get_conn)):
+    return service.list_files(conn, u["id"], ws)
+
+
+@router.post("/files/{file_id}/share")
+def share_file(file_id: str, b: ShareIn, u=Depends(current_user), conn=Depends(get_conn)):
+    return service.share_file(conn, u["id"], file_id, b.to_user_ids, b.message)
+
+
+@router.get("/files/{file_id}/download")
+def download(file_id: str, u=Depends(current_user), conn=Depends(get_conn)):
+    f = service.file_for_download(conn, u["id"], file_id)
+    data = storage.get(f["path"])
+    return Response(data, media_type=f["mime"] or "application/octet-stream", headers={
+        "Content-Disposition": "attachment; filename*=UTF-8''" + quote(f["name"]), "X-Content-Type-Options": "nosniff"})
+
+
+@router.get("/notifications")
+def notifications(unread: bool = False, u=Depends(current_user), conn=Depends(get_conn)):
+    return service.list_notifications(conn, u["id"], unread)
+
+
+@router.post("/notifications/read-all")
+def read_all(u=Depends(current_user), conn=Depends(get_conn)):
+    return {"updated": service.mark_read(conn, u["id"], None)}
+
+
+@router.post("/notifications/{nid}/read")
+def read_one(nid: str, u=Depends(current_user), conn=Depends(get_conn)):
+    return {"updated": service.mark_read(conn, u["id"], nid)}
 
 
 app = FastAPI(title="Team API")

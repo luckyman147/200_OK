@@ -211,7 +211,7 @@ def test_local_backend_signs_in_remotely_and_forwards(monkeypatch):
         return httpx.Response(200, json={"access_token": "AT", "refresh_token": "RT", "expires_in": 3600,
                                          "user": {"id": "u1", "email": "a@x.io"}})
 
-    def fake_request(method, url, json=None, params=None, timeout=None, headers=None):
+    def fake_request(method, url, json=None, content=None, params=None, timeout=None, headers=None):
         calls.append((method, url, headers["Authorization"]))
         return httpx.Response(200, json=[{"id": "w1"}])
     monkeypatch.setattr(remote.httpx, "post", fake_post)
@@ -225,3 +225,125 @@ def test_local_backend_signs_in_remotely_and_forwards(monkeypatch):
     c.post("/remote/logout")
     assert c.get("/remote/status").json()["signed_in"] is False
     assert c.get("/remote/team/workspaces").status_code == 401    # signed out -> no calls
+
+
+# ---- files, shares, notifications ------------------------------------------------------------------------
+
+def _team(conn, *names):
+    """An owner plus members of one workspace; returns (workspace_id, [user ids])."""
+    ids = [_user(conn, f"{n}-f@x.io") for n in names]
+    ws = service.create_workspace(conn, ids[0], "T")["id"]
+    for u in ids[1:]:
+        service.respond_to_invite(conn, u, service.create_invite(conn, ids[0], ws, u, "member")["id"], True)
+    return ws, ids
+
+
+def test_share_notifies_recipient_and_grants_access(conn):
+    ws, (owner, bob, eve) = _team(conn, "owner", "bob", "eve")
+    f = service.create_file(conn, owner, ws, "Plan.pdf", 2048, "application/pdf", f"{ws}/x1")
+    assert service.share_file(conn, owner, f["id"], [bob], "please review")["shared"] == 1
+    n = service.list_notifications(conn, bob, unread=True)
+    shared = [x for x in n if x["type"] == "file_shared"]
+    assert len(shared) == 1 and "owner-f@x.io" in shared[0]["title"]
+    assert shared[0]["resource_id"] == f["id"] and "Plan.pdf" in shared[0]["body"] and "2.0 KB" in shared[0]["body"]
+    assert service.file_for_download(conn, bob, f["id"])["path"] == f"{ws}/x1"
+    with pytest.raises(TeamError) as e:                       # a member who was not shared with cannot download
+        service.file_for_download(conn, eve, f["id"])
+    assert e.value.status == 404
+    assert service.share_file(conn, owner, f["id"], [bob], None)["shared"] == 0   # no duplicate share or ping
+
+
+def test_share_rules(conn):
+    ws, (owner, bob, eve) = _team(conn, "owner", "bob", "eve")
+    outsider = _user(conn, "out-f@x.io")
+    f = service.create_file(conn, owner, ws, "a.txt", 1, None, f"{ws}/x2")
+    with pytest.raises(TeamError):                            # only workspace members can receive
+        service.share_file(conn, owner, f["id"], [outsider], None)
+    service.share_file(conn, owner, f["id"], [bob], None)
+    with pytest.raises(TeamError):                            # a plain member cannot re-share someone else's file
+        service.share_file(conn, bob, f["id"], [eve], None)
+    with pytest.raises(TeamError):
+        service.share_file(conn, owner, f["id"], [], None)
+    with pytest.raises(TeamError):
+        service.create_file(conn, outsider, ws, "x", 1, None, "p")   # outsiders cannot upload
+
+
+def test_notifications_read_state_and_isolation(conn):
+    ws, (owner, bob) = _team(conn, "owner", "bob")
+    f = service.create_file(conn, owner, ws, "a.txt", 1, None, f"{ws}/x3")
+    service.share_file(conn, owner, f["id"], [bob], None)
+    nid = service.list_notifications(conn, bob, unread=True)[0]["id"]
+    assert service.mark_read(conn, owner, nid) == 0           # someone else cannot mark it read
+    assert service.mark_read(conn, bob, nid) == 1
+    assert nid not in [x["id"] for x in service.list_notifications(conn, bob, unread=True)]
+    assert nid in [x["id"] for x in service.list_notifications(conn, bob)]
+    assert service.list_notifications(conn, owner, unread=True) == [] or all(
+        x["type"] != "file_shared" for x in service.list_notifications(conn, owner))
+
+
+def test_invite_creates_notification(conn):
+    owner, bob = _user(conn, "owner-n@x.io"), _user(conn, "bob-n@x.io")
+    ws = service.create_workspace(conn, owner, "Acme")["id"]
+    service.create_invite(conn, owner, ws, bob, "member")
+    n = service.list_notifications(conn, bob, unread=True)
+    assert n[0]["type"] == "invite" and "Acme" in n[0]["title"]
+
+
+def test_file_names_are_sanitised():
+    bs = chr(92)
+    for evil in ("../../etc/passwd", "a/b" + bs + "c", "x:y*z?.txt"):
+        out = service.clean_name(evil)
+        assert "/" not in out and bs not in out and ":" not in out and not out.startswith(".")
+    assert service.clean_name("Plan v2.pdf") == "Plan v2.pdf"
+    with pytest.raises(TeamError):
+        service.clean_name("  ..  ")
+    assert service.human_size(2048) == "2.0 KB" and service.human_size(5 * 1024 * 1024) == "5.0 MB"
+
+
+def test_storage_round_trip_is_private_and_cleans_up():
+    from app.team import storage
+    path = f"selftest/{uuid.uuid4()}"
+    try:
+        storage.put(path, b"hello", "text/plain")
+    except TeamError as e:
+        pytest.skip(f"storage not available: {e.message}")
+    try:
+        assert storage.get(path) == b"hello"
+        import httpx, os
+        pub = httpx.get(os.environ["SUPABASE_URL"] + f"/storage/v1/object/public/files/{path}")
+        assert pub.status_code >= 400                          # the bucket is not public
+    finally:
+        storage.delete(path)
+
+
+def test_upload_endpoint_end_to_end(conn, monkeypatch):
+    from fastapi.testclient import TestClient
+    from app.team import main, storage
+    from app.team.auth import current_user
+    from app.team.db import get_conn
+    ws, (owner, bob) = _team(conn, "owner", "bob")
+    stored = {}
+    monkeypatch.setattr(storage, "put", lambda p, d, m: stored.__setitem__(p, d))
+    monkeypatch.setattr(storage, "get", lambda p: stored[p])
+    who = {"id": owner}
+    main.app.dependency_overrides[current_user] = lambda: {"id": who["id"], "email": None}
+    main.app.dependency_overrides[get_conn] = lambda: conn
+    try:
+        c = TestClient(main.app)
+        r = c.post(f"/team/workspaces/{ws}/files?name=Report.pdf", content=b"%PDF-data", headers={"content-type": "application/pdf"})
+        assert r.status_code == 200, r.text
+        fid = r.json()["id"]
+        assert c.post(f"/team/files/{fid}/share", json={"to_user_ids": [bob], "message": "hi"}).json() == {"shared": 1}
+        who["id"] = bob
+        d = c.get(f"/team/files/{fid}/download")
+        assert d.status_code == 200 and d.content == b"%PDF-data"
+        assert "Report.pdf" in d.headers["content-disposition"] and d.headers["x-content-type-options"] == "nosniff"
+        assert "file_shared" in [n["type"] for n in c.get("/team/notifications?unread=true").json()]
+        who["id"] = str(uuid.uuid4())                          # a stranger
+        assert c.get(f"/team/files/{fid}/download").status_code == 404
+        who["id"] = owner
+        monkeypatch.setattr(service, "MAX_FILE_BYTES", 4)
+        assert c.post(f"/team/workspaces/{ws}/files?name=big.bin", content=b"12345678").status_code == 413
+        assert c.post(f"/team/workspaces/{ws}/files?name=none.bin", content=b"").status_code == 422
+    finally:
+        main.app.dependency_overrides.clear()

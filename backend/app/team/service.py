@@ -137,6 +137,8 @@ def create_invite(conn, uid: str, workspace_id: str, invitee_user_id: str, role:
             raise TeamError(409, "An invite is already pending")
         raise
     ws = conn.execute("SELECT name FROM workspaces WHERE id=%s", (workspace_id,)).fetchone()
+    notify(conn, invitee_user_id, "invite", "invite", inv["id"], workspace_id,
+           f"{_email(conn, uid)} invited you to {ws['name']}", f"Role: {role}")
     return {"id": str(inv["id"]), "workspace_id": workspace_id, "workspace_name": ws["name"],
             "invitee_user_id": invitee_user_id, "role": role, "expires_at": inv["expires_at"].isoformat()}
 
@@ -170,3 +172,116 @@ def revoke_invite(conn, uid: str, workspace_id: str, invite_id: str) -> None:
                      (invite_id, workspace_id)).rowcount
     if not n:
         raise TeamError(404, "Pending invite not found")
+
+
+# ---- files, shares, notifications ---------------------------------------------------------------------
+
+MAX_FILE_BYTES = 25 * 1024 * 1024
+MAX_RECIPIENTS = 20
+_BAD_NAME_CHARS = {"/", chr(92), ":", "*", "?", '"', "<", ">", "|"}
+
+
+def _email(conn, uid: str) -> str:
+    r = conn.execute("SELECT email FROM auth.users WHERE id=%s", (uid,)).fetchone()
+    return (r or {}).get("email") or "Someone"
+
+
+def clean_name(name: str) -> str:
+    n = "".join("_" if (c in _BAD_NAME_CHARS or ord(c) < 32) else c for c in (name or "").strip()).strip(". ")[:200]
+    if not n:
+        raise TeamError(422, "The file needs a name")
+    return n
+
+
+def human_size(n: int) -> str:
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{n / 1024 / 1024:.1f} MB"
+
+
+def notify(conn, user_id: str, type_: str, resource_type: str, resource_id, workspace_id, title: str, body: str | None) -> None:
+    conn.execute("INSERT INTO notifications(user_id, workspace_id, type, resource_type, resource_id, title, body) "
+                 "VALUES (%s,%s,%s,%s,%s,%s,%s)",
+                 (user_id, workspace_id, type_, resource_type, resource_id, title[:200], (body or "")[:400] or None))
+
+
+def create_file(conn, uid: str, workspace_id: str, name: str, size: int, mime: str | None, path: str) -> dict:
+    role = require_member(conn, uid, workspace_id)
+    if role == "guest":
+        raise TeamError(403, "Guests cannot upload files")
+    r = conn.execute("INSERT INTO files(workspace_id, uploader_id, name, size, mime, storage_path) "
+                     "VALUES (%s,%s,%s,%s,%s,%s) RETURNING id, created_at",
+                     (workspace_id, uid, clean_name(name), size, (mime or "")[:100] or None, path)).fetchone()
+    return {"id": str(r["id"]), "name": clean_name(name), "size": size, "created_at": r["created_at"].isoformat()}
+
+
+def _file_row(conn, uid: str, file_id: str):
+    """The file, only if the caller uploaded it or it was shared with them."""
+    row = conn.execute("SELECT f.* FROM files f WHERE f.id=%s AND (f.uploader_id=%s OR EXISTS "
+                       "(SELECT 1 FROM shares s WHERE s.file_id=f.id AND s.to_user=%s))", (file_id, uid, uid)).fetchone()
+    if not row:
+        raise TeamError(404, "File not found")
+    return row
+
+
+def list_files(conn, uid: str, workspace_id: str) -> list[dict]:
+    require_member(conn, uid, workspace_id)
+    rows = conn.execute(
+        "SELECT f.id, f.name, f.size, f.created_at, f.uploader_id, u.email AS uploader, "
+        "       (f.uploader_id = %s) AS mine "
+        "FROM files f JOIN auth.users u ON u.id = f.uploader_id "
+        "WHERE f.workspace_id=%s AND (f.uploader_id=%s OR EXISTS (SELECT 1 FROM shares s WHERE s.file_id=f.id AND s.to_user=%s)) "
+        "ORDER BY f.created_at DESC LIMIT 200", (uid, workspace_id, uid, uid)).fetchall()
+    return [{"id": str(r["id"]), "name": r["name"], "size": r["size"], "created_at": r["created_at"].isoformat(),
+             "uploader": r["uploader"], "mine": bool(r["mine"])} for r in rows]
+
+
+def share_file(conn, uid: str, file_id: str, to_user_ids: list[str], message: str | None) -> dict:
+    f = _file_row(conn, uid, file_id)
+    if str(f["uploader_id"]) != uid:
+        require_admin(conn, uid, str(f["workspace_id"]))  # only the uploader or an admin re-shares
+    ids = list(dict.fromkeys(to_user_ids or []))
+    if not ids:
+        raise TeamError(422, "Choose at least one person")
+    if len(ids) > MAX_RECIPIENTS:
+        raise TeamError(422, f"Share with at most {MAX_RECIPIENTS} people at a time")
+    ws = str(f["workspace_id"])
+    sender = _email(conn, uid)
+    msg = (message or "").strip()[:300] or None
+    sent = 0
+    for to in ids:
+        if to == uid:
+            continue
+        if role_of(conn, to, ws) is None:
+            raise TeamError(422, "You can only share with members of this workspace")
+        r = conn.execute("INSERT INTO shares(workspace_id, file_id, from_user, to_user, message) VALUES (%s,%s,%s,%s,%s) "
+                         "ON CONFLICT (file_id, to_user) DO NOTHING RETURNING id", (ws, file_id, uid, to, msg)).fetchone()
+        if r:
+            sent += 1
+            body = f"{f['name']} ({human_size(f['size'])})" + (f" - {msg}" if msg else "")
+            notify(conn, to, "file_shared", "file", file_id, ws, f"{sender} shared a file with you", body)
+    return {"shared": sent}
+
+
+def file_for_download(conn, uid: str, file_id: str) -> dict:
+    f = _file_row(conn, uid, file_id)
+    return {"name": f["name"], "mime": f["mime"], "path": f["storage_path"]}
+
+
+def list_notifications(conn, uid: str, unread: bool = False) -> list[dict]:
+    rows = conn.execute("SELECT id, type, resource_type, resource_id, workspace_id, title, body, created_at, read_at "
+                        "FROM notifications WHERE user_id=%s" + (" AND read_at IS NULL" if unread else "") +
+                        " ORDER BY created_at DESC LIMIT 50", (uid,)).fetchall()
+    return [{"id": str(r["id"]), "type": r["type"], "resource_type": r["resource_type"],
+             "resource_id": str(r["resource_id"]), "workspace_id": str(r["workspace_id"]) if r["workspace_id"] else None,
+             "title": r["title"], "body": r["body"], "created_at": r["created_at"].isoformat(),
+             "read": r["read_at"] is not None} for r in rows]
+
+
+def mark_read(conn, uid: str, notification_id: str | None) -> int:
+    if notification_id:
+        return conn.execute("UPDATE notifications SET read_at=now() WHERE id=%s AND user_id=%s AND read_at IS NULL",
+                            (notification_id, uid)).rowcount
+    return conn.execute("UPDATE notifications SET read_at=now() WHERE user_id=%s AND read_at IS NULL", (uid,)).rowcount
