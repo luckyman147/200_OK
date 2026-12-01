@@ -4,8 +4,11 @@ Supabase session never reaches the renderer: the refresh token lives in the OS k
 access token stays in memory."""
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
+import socket
 from typing import Optional
 
 import httpx
@@ -15,6 +18,7 @@ from pydantic import BaseModel
 
 router = APIRouter(prefix="/remote")
 KEYRING_SERVICE, KEYRING_KEY = "council", "remote:session"
+DEVICE_KEY = "remote:device"
 _access: dict = {"token": None}
 
 
@@ -81,7 +85,12 @@ def sign_in(path: str, email: str, password: str) -> dict:
     d = r.json()
     if d.get("confirm_email"):
         return {"confirm_email": True, "user": d.get("user")}
-    return {"user": _adopt(d)}
+    user = _adopt(d)
+    try:
+        register_device()
+    except Exception:  # the person is signed in either way; the next heartbeat retries
+        pass
+    return {"user": user}
 
 
 def _refresh() -> bool:
@@ -115,6 +124,46 @@ def request(method: str, path: str, *, json_body=None, params=None, content=None
     return r
 
 
+# ---- this installation as a "device": proves the person has the app, and shows them as online -----------------
+
+def device_identity() -> dict:
+    """A keypair created once per installation. The private half never leaves the system keyring."""
+    import keyring
+    raw = keyring.get_password(KEYRING_SERVICE, DEVICE_KEY)
+    if raw:
+        return json.loads(raw)
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import x25519
+    priv = x25519.X25519PrivateKey.generate()
+    pub = priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    ident = {
+        "public_key": base64.b64encode(pub).decode(),
+        "private_key": base64.b64encode(priv.private_bytes(
+            serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption())).decode(),
+        "fingerprint": hashlib.sha256(pub).hexdigest()[:32],
+    }
+    keyring.set_password(KEYRING_SERVICE, DEVICE_KEY, json.dumps(ident))
+    return ident
+
+
+def register_device() -> None:
+    ident = device_identity()
+    r = request("POST", "/team/devices", json_body={
+        "public_key": ident["public_key"], "fingerprint": ident["fingerprint"], "label": socket.gethostname()[:80]})
+    if r.status_code >= 400:
+        raise RemoteError(r.status_code, _detail(r))
+
+
+def heartbeat() -> None:
+    """Mark this device online; registers it first if the server has not seen it (for example after a new sign-in)."""
+    fp = device_identity()["fingerprint"]
+    r = request("POST", f"/team/devices/{fp}/heartbeat", json_body={})
+    if r.status_code == 404:
+        register_device()
+    elif r.status_code >= 400:
+        raise RemoteError(r.status_code, _detail(r))
+
+
 # ---- routes (protected by the local backend's own token middleware) ---------------------------------
 
 class Creds(BaseModel):
@@ -142,6 +191,15 @@ def signup(b: Creds):
 @router.post("/logout")
 def logout():
     clear()
+    return {"ok": True}
+
+
+@router.post("/heartbeat")
+def beat():
+    try:
+        heartbeat()
+    except RemoteError as e:
+        raise HTTPException(e.status, e.detail)
     return {"ok": True}
 
 

@@ -218,7 +218,7 @@ def test_local_backend_signs_in_remotely_and_forwards(monkeypatch):
     monkeypatch.setattr(remote.httpx, "request", fake_request)
     c = TestClient(app, headers={"Authorization": f"Bearer {TOKEN}"})
     assert c.post("/remote/login", json={"email": "a@x.io", "password": "password123"}).json()["user"]["id"] == "u1"
-    assert "AT" not in str(store) and "RT" in str(store)          # only the refresh token is persisted
+    assert "AT" not in store[remote.KEYRING_KEY] and "RT" in store[remote.KEYRING_KEY]   # only the refresh token is persisted
     assert c.get("/remote/team/workspaces").json() == [{"id": "w1"}]
     assert calls[-1] == ("GET", "https://api.example.com/team/workspaces", "Bearer AT")
     assert c.get("/remote/team/../auth/login").status_code in (400, 404)
@@ -347,3 +347,29 @@ def test_upload_endpoint_end_to_end(conn, monkeypatch):
         assert c.post(f"/team/workspaces/{ws}/files?name=none.bin", content=b"").status_code == 422
     finally:
         main.app.dependency_overrides.clear()
+
+
+def test_device_registration_and_heartbeat(monkeypatch):
+    import base64, httpx, keyring
+    from app import remote
+    store = {}
+    monkeypatch.setattr(keyring, "get_password", lambda s, k: store.get(k))
+    monkeypatch.setattr(keyring, "set_password", lambda s, k, v: store.__setitem__(k, v))
+    monkeypatch.setenv("COUNCIL_REMOTE_URL", "https://api.example.com")
+    remote._access["token"] = "AT"
+    a, b = remote.device_identity(), remote.device_identity()
+    assert a == b                                                   # created once, then reused
+    assert len(base64.b64decode(a["public_key"])) == 32 and len(a["fingerprint"]) == 32
+    sent = []
+
+    def fake_request(method, url, json=None, content=None, params=None, timeout=None, headers=None):
+        sent.append((method, url.replace("https://api.example.com", ""), json))
+        if url.endswith("/heartbeat") and not any(m == "POST" and u == "/team/devices" for m, u, _ in sent):
+            return httpx.Response(404, json={"detail": "Unknown device: register it first"})
+        return httpx.Response(200, json={"ok": True})
+    monkeypatch.setattr(remote.httpx, "request", fake_request)
+    remote.heartbeat()                                              # unknown to the server -> registers it
+    assert [(m, u) for m, u, _ in sent] == [("POST", f"/team/devices/{a['fingerprint']}/heartbeat"), ("POST", "/team/devices")]
+    assert sent[1][2]["public_key"] == a["public_key"] and "private" not in str(sent[1][2])   # private key never leaves
+    remote.heartbeat()                                              # known now -> a single heartbeat call
+    assert len(sent) == 3
