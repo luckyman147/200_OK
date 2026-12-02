@@ -108,6 +108,8 @@ def ask(run: Optional[Run], label: str, provider: providers.Provider, prompt: st
     cancel = run.cancel if run else None
     if localise:
         prompt = prompt + "\n\n" + _lang_rule()
+    if model is None and db.get_settings().get("token_saver"):
+        prompt = prompt + "\nKeep output concise (max 150 words, bullet points only)."
 
     def call(p: str) -> str:
         text = ""
@@ -139,9 +141,15 @@ def ask(run: Optional[Run], label: str, provider: providers.Provider, prompt: st
         return parse_model(model, call(retry))
 
 
+_ECO_FAST_AGENTS = {"research", "problem", "opportunity", "strategy", "evaluate", "chief", "merge", "synthesis", "tasks"}
+
+
 def tier_for(agent: str) -> str:
     """The model tier chosen in Settings for this kind of agent ("fast" or "strong")."""
-    t = db.get_settings().get("agent_tiers", {}).get(agent, "fast")
+    s = db.get_settings()
+    if s.get("token_saver") and agent in _ECO_FAST_AGENTS:
+        return "fast"
+    t = s.get("agent_tiers", {}).get(agent, "fast")
     return t if t in ("fast", "strong") else "fast"
 
 
@@ -182,13 +190,16 @@ def _scratch() -> str:
 
 
 # ----------------------------------------------------------------- research
-def run_research(run: Run, refresh: bool = False) -> None:
+def run_research(run: Run, refresh: bool = False, note_ids: Optional[list[str]] = None) -> None:
     """Find similar projects. Projects the user selected are kept; the rest are replaced by new ones."""
     project = project_row(run.project_id)
     s = db.get_settings()
     prov = _provider_for(project)
     desc = project["description"]
     max_q = int(s["max_queries"])
+    if s.get("token_saver"):
+        max_q = min(max_q, 2)
+    team_notes = _team_notes_block(run.project_id, "research", note_ids)
     run.emit("stage", stage="research", text="Thinking of searches")
 
     current = db.q("SELECT repo, selected FROM research_items WHERE project_id=?", (run.project_id,))
@@ -197,7 +208,7 @@ def run_research(run: Run, refresh: bool = False) -> None:
         r["repo"].lower() for r in db.q("SELECT repo FROM research_dismissed WHERE project_id=?", (run.project_id,))}
 
     key = hashlib.sha256(f"v2|{desc}|{max_q}|{prov.id}".encode()).hexdigest()
-    if s["use_cache"] and not refresh and not current:
+    if s["use_cache"] and not refresh and not current and not team_notes:
         hit = db.one("SELECT payload FROM research_cache WHERE key=?", (key,))
         if hit:
             items = json.loads(hit["payload"])
@@ -207,7 +218,7 @@ def run_research(run: Run, refresh: bool = False) -> None:
             return
 
     queries = ask(run, "Search ideas", prov,
-                  f"""A hackathon team wants to build this:\n\n{desc}\n{_found_hint(current, exclude)}
+                  f"""A hackathon team wants to build this:\n\n{desc}\n{_brief_text(project)}{team_notes}{_found_hint(current, exclude)}
 Suggest {max_q} short GitHub search queries (2 to 4 keywords each) that would find existing
 projects similar to this idea. Write the queries in English, even if the idea is not.
 Reply with ONLY JSON: {{"queries": ["...", "..."]}}""",
@@ -310,7 +321,10 @@ Reply with ONLY JSON: {{"queries": ["...", "..."]}}""",
                       "missing": sm.missing if sm else [],
                       "meta": {**_meta(r), "deps": deps, "analysed": bool(sm)}})
     _store_items(run.project_id, items)
-    if s["use_cache"] and not paused and not current and all(i["meta"]["analysed"] for i in items):
+    if note_ids:
+        from . import streams
+        streams.mark_notes_applied(run.project_id, note_ids)
+    if s["use_cache"] and not paused and not current and not team_notes and all(i["meta"]["analysed"] for i in items):
         db.x("INSERT OR REPLACE INTO research_cache(key,payload,created_at) VALUES(?,?,?)",
              (key, json.dumps(items), db.now()))
     run.emit("items", items=items)
@@ -346,7 +360,7 @@ For EACH repo above write:
 Include one entry for every repo listed, even when the evidence is thin. Reply with ONLY JSON:
 {"items": [{"repo": "owner/name", "stack": "...", "summary": "...", "frameworks": [{"name": "...", "usage": "..."}],
  "advantages": ["..."], "missing": ["..."], "gap": "..."}]}""",
-                       cwd=_scratch(), tier="strong", model=Summaries, timeout=240, project=project)
+                       cwd=_scratch(), tier=tier_for("research"), model=Summaries, timeout=240, project=project)
             return summ.items
         except Cancelled:
             raise
@@ -401,7 +415,8 @@ def _meta(r: dict) -> dict:
 def _brief_text(project: dict) -> str:
     """The extra parameters from the Describe step, as plain text for prompts."""
     p = json.loads(project.get("params") or "{}")
-    labels = [("track", "Hackathon track or theme"), ("platform", "Target platform"),
+    labels = [("requirements", "Project requirements"), ("goals", "Project goals"),
+              ("track", "Hackathon track or theme"), ("platform", "Target platform"),
               ("skills", "Team strengths"), ("stack_pref", "Preferred or required technology"),
               ("judging", "Judging focus"), ("level", "Experience level"), ("constraints", "Constraints")]
     lines = []
@@ -412,6 +427,23 @@ def _brief_text(project: dict) -> str:
         if v:
             lines.append(f"- {label}: {v}")
     return ("The team's brief:\n" + "\n".join(lines)) if lines else ""
+
+
+def _team_notes_block(pid: str, stage: str, note_ids: Optional[list[str]] = None) -> str:
+    """Format selected teammate notes for the given pipeline stage into prompt instructions."""
+    if not note_ids:
+        return ""
+    from . import streams
+    rows = streams.fetch_stage_notes(pid, stage, note_ids)
+    if not rows:
+        return ""
+    lines = []
+    for r in rows:
+        role = f"[{r['author_role']} · " if r.get("author_role") else "["
+        who = (r.get("author") or "teammate").split("@")[0]
+        tgt = f" (on {r['target_ref']})" if r.get("target_ref") else ""
+        lines.append(f"- {role}{who}]{tgt}: {r['text']}")
+    return "\nTeam notes for this step (address these explicitly):\n" + "\n".join(lines) + "\n"
 
 
 def _found_hint(current: list[dict], exclude: set) -> str:
@@ -477,12 +509,13 @@ def _fit_anchor(anchor: str, draft: str) -> str:
     return best or draft[:80]
 
 
-def run_council(run: Run, use_idea: bool = False) -> None:
+def run_council(run: Run, use_idea: bool = False, note_ids: Optional[list[str]] = None) -> None:
     project = project_row(run.project_id)
     s = db.get_settings()
     prov = _provider_for(project)
     desc, hours = project["description"], project["hours"]
     brief = _brief_text(project)
+    team_notes = _team_notes_block(run.project_id, "council", note_ids)
     research_text = _research_blob(run.project_id)
     scratch = _scratch()
     direction = ""
@@ -495,7 +528,7 @@ def run_council(run: Run, use_idea: bool = False) -> None:
 
     run.emit("stage", stage="council", text="Writing a first draft")
     draft = ask(run, "Draft", prov,
-                f"""A team has {hours} hours at a hackathon. Their challenge:\n{desc}\n{brief}\n{direction}
+                f"""A team has {hours} hours at a hackathon. Their challenge:\n{desc}\n{brief}{team_notes}\n{direction}
 Existing projects found:\n{research_text}\n
 Write a concept draft in Markdown, at most 150 words, straight to the point. Use exactly these four
 sections, each a "## " heading followed by 2 or 3 bullets ("- ") of at most 15 words:
@@ -505,13 +538,15 @@ sections, each a "## " heading followed by 2 or 3 bullets ("- ") of at most 15 w
 ## Demo
 No intro, no filler, no bold or other inline formatting, no extra headings. Use concrete phrases,
 because reviewers will quote them. Reply with only the draft.""",
-                cwd=scratch, tier=s["synth_tier"], timeout=150, project=project)
+                cwd=scratch, tier=("fast" if s.get("token_saver") else s["synth_tier"]), timeout=150, project=project)
     draft = str(draft).strip()
     db.x("UPDATE projects SET draft=?, updated_at=? WHERE id=?", (draft, db.now(), run.project_id))
     db.x("DELETE FROM council_notes WHERE project_id=?", (run.project_id,))
     run.emit("draft", text=draft)
 
     enabled = [n for n, on in s["personas"].items() if on and n in PERSONAS]
+    if s.get("token_saver") and len(enabled) > 2:
+        enabled = enabled[:2]
     run.emit("stage", stage="council", text=f"{len(enabled)} reviewers are reading the draft")
     all_notes: list[dict] = []
 
@@ -578,7 +613,7 @@ Reply with ONLY JSON: {{"decisions": [{{"topic": "...", "note_ids": [1, 2], "dec
 
     run.emit("stage", stage="council", text="Writing the specification")
     plan = ask(run, "Specification", prov,
-               f"""Write the project specification for a small team. {hours} hours. {brief}\nKeep the scope small enough to finish.
+               f"""Write the project specification for a small team. {hours} hours. {brief}{team_notes}\nKeep the scope small enough to finish.
 
 CHALLENGE:\n{desc}\n{direction}
 DRAFT:\n{draft}\n\nDECISIONS OF THE REVIEW COUNCIL:\n{decisions_text}\nOPEN QUESTIONS: {questions_text}\n
@@ -594,6 +629,9 @@ Reply with ONLY a JSON object of exactly this shape:\n{PLAN_SHAPE}""",
                cwd=scratch, tier=tier_for("spec"), model=Plan, timeout=300, project=project)
     plan = _apply_structure(run, prov, project, s, scratch, plan)
     version = add_plan_version(run.project_id, plan, "council")
+    if note_ids:
+        from . import streams
+        streams.mark_notes_applied(run.project_id, note_ids, version)
     db.x("DELETE FROM chat_messages WHERE project_id=?", (run.project_id,))
     db.x("UPDATE projects SET status='planned' WHERE id=?", (run.project_id,))
     run.emit("plan", version=version, plan=json.loads(plan.model_dump_json()))
@@ -657,11 +695,11 @@ def stop_plan_job(pid: str) -> bool:
 
 
 def plan_chat(pid: str, message: str, *, source: str = "chat", shown: Optional[str] = None,
-              comment_ids: Optional[list[int]] = None) -> dict:
+              comment_ids: Optional[list[int]] = None, note_ids: Optional[list[str]] = None) -> dict:
     """Change the plan as the message asks (and as the pinned comments say). Can be stopped with stop_plan_job."""
     project = project_row(pid)
     with plan_job(pid, project.get("provider") or "") as run:
-        return _plan_chat(run, project, message, source, shown, comment_ids or [])
+        return _plan_chat(run, project, message, source, shown, comment_ids or [], note_ids or [])
 
 
 def _comment_details(pid: str, ids: list[int]) -> tuple[str, list[int]]:
@@ -676,7 +714,8 @@ def _comment_details(pid: str, ids: list[int]) -> tuple[str, list[int]]:
     return (head + "\n".join(lines) if lines else ""), [c["id"] for c in rows]
 
 
-def _plan_chat(run: Run, project: dict, message: str, source: str, shown: Optional[str], comment_ids: list[int]) -> dict:
+def _plan_chat(run: Run, project: dict, message: str, source: str, shown: Optional[str], comment_ids: list[int],
+               note_ids: Optional[list[str]] = None) -> dict:
     pid = project["id"]
     if project["status"] in ("approved", "building", "built"):
         raise ValueError("The plan is approved. Create a new version to change it.")
@@ -686,10 +725,11 @@ def _plan_chat(run: Run, project: dict, message: str, source: str, shown: Option
     prov = _provider_for(project)
     old = json.loads(cur["plan_json"])
     details, attached = _comment_details(pid, comment_ids) if comment_ids else ("", [])
+    team_notes = _team_notes_block(pid, "plan", note_ids)
     prompt = f"""You edit a hackathon build plan. Apply the user's request to the plan and keep everything else.
 Keep milestone hours within {project['hours']} total. {_brief_text(project)} Do not add more than 8 features.
 
-CURRENT PLAN:\n{json.dumps(old, indent=1)}\n\nUSER REQUEST:\n{message}{details}\n
+CURRENT PLAN:\n{json.dumps(old, indent=1)}\n\nUSER REQUEST:\n{message}{details}{team_notes}\n
 {structure.prompt_block(preset=(old.get("structure") or {}).get("preset") or None)}
 Make every change the user asks for inside "plan" itself (features, stack, milestones, risks, file_tree). Only what
 is in "plan" counts, so the reply must describe only changes you really made there. If something cannot be done,
@@ -718,6 +758,9 @@ same shape as the current plan>}}"""
     changed = spec.sections_for_paths([op["path"] for op in patch])
     if patch and attached:  # the comments sent with this request are done once the plan really changed
         db.x(f"UPDATE plan_comments SET status='resolved', resolved_version=? WHERE id IN ({','.join('?' * len(attached))})", (version, *attached))
+    if patch and note_ids:
+        from . import streams
+        streams.mark_notes_applied(pid, note_ids, version)
     return {"reply": res.reply, "patch": patch, "version": version, "changed": bool(patch),
             "plan": new, "changed_sections": changed, "affected": spec.affected_sections(changed),
             "resolved": attached if patch else []}

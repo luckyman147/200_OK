@@ -15,21 +15,41 @@ from .env import load_env
 
 router = APIRouter(prefix="/auth")
 
-_hits: dict[str, deque] = defaultdict(deque)
+_hits: dict[tuple[str, str], deque] = defaultdict(deque)
 _lock = threading.Lock()
-LIMIT, WINDOW = 10, 60.0  # attempts per IP per minute (single Render instance; use Redis if you scale out)
+WINDOW = 60.0
+# Attempts per minute (single Render instance; use Redis if you scale out). Sign-in and sign-up are limited per
+# address (generous, since people share networks) and per account (strict, which is what stops password guessing);
+# refreshing a session has its own larger allowance so failed logins never log people out.
+LIMIT_LOGIN_IP, LIMIT_LOGIN_ACCOUNT, LIMIT_REFRESH_IP = 30, 10, 60
 
 
-def _throttle(request: Request) -> None:
-    ip = request.client.host if request.client else "?"
+def _client_ip(request: Request) -> str:
+    """The caller's address. Behind Render's proxy request.client is the proxy itself (the same for everyone), so use the
+    last X-Forwarded-For entry: the address the proxy saw, which a caller cannot choose."""
+    last = request.headers.get("x-forwarded-for", "").split(",")[-1].strip()
+    return last or (request.client.host if request.client else "?")
+
+
+def _hit(bucket: str, key: str, limit: int) -> None:
     now = time.monotonic()
     with _lock:
-        q = _hits[ip]
+        q = _hits[(bucket, key)]
         while q and now - q[0] > WINDOW:
             q.popleft()
-        if len(q) >= LIMIT:
+        if len(q) >= limit:
             raise HTTPException(429, "Too many attempts, try again in a minute")
         q.append(now)
+
+
+def _throttle(request: Request, email: str | None = None) -> None:
+    """Limit sign-in and sign-up (by address and by account), or a session refresh (email is None)."""
+    ip = _client_ip(request)
+    if email is None:
+        _hit("refresh-ip", ip, LIMIT_REFRESH_IP)
+        return
+    _hit("login-ip", ip, LIMIT_LOGIN_IP)
+    _hit("login-account", email.strip().lower(), LIMIT_LOGIN_ACCOUNT)
 
 
 class Credentials(BaseModel):
@@ -62,7 +82,7 @@ def _session(r: httpx.Response) -> dict:
 
 @router.post("/signup")
 def signup(b: Credentials, request: Request):
-    _throttle(request)
+    _throttle(request, b.email)
     r = _call("/signup", b.model_dump())
     if r.status_code >= 400:
         raise HTTPException(400, "Could not create the account")  # do not reveal whether the email exists
@@ -74,7 +94,7 @@ def signup(b: Credentials, request: Request):
 
 @router.post("/login")
 def login(b: Credentials, request: Request):
-    _throttle(request)
+    _throttle(request, b.email)
     r = _call("/token", b.model_dump(), {"grant_type": "password"})
     if r.status_code >= 400:
         raise HTTPException(401, "Wrong email or password")

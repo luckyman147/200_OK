@@ -15,8 +15,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
-from . import remote
-from . import apiproviders, brainstorm, build, comments, db, evidence, intel, lifecycle, pipeline, providers, research, runs, sandbox, spec
+from . import monitor, planshare, remote, streams
+from . import apiproviders, brainstorm, build, comments, db, evidence, intel, lifecycle, pipeline, providercheck, providers, research, runs, sandbox, spec, timers
 from .runner import Cancelled
 from .schema import Plan
 
@@ -26,7 +26,7 @@ apiproviders.install()  # Ollama, OpenRouter, DeepSeek, Grok and the others join
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    db.init()
+    remote.startup()  # opens the signed-in account's database (db.init runs inside)
     apiproviders.install()  # now that the database exists, pick up custom providers and their settings
     lifecycle.start()
     import threading
@@ -41,6 +41,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173", "null", "file://"],
     allow_methods=["*"], allow_headers=["*"],
+    expose_headers=["X-Cache", "X-Data-Version"],  # the screens read these to know a reply came from memory
 )
 
 
@@ -58,7 +59,7 @@ app.include_router(remote.router)
 
 @app.get("/health")
 def health():
-    return {"ok": True, "db": str(db.DB_PATH), "active_runs": lifecycle.active_runs()}
+    return {"ok": True, "api": 2, "db": str(db.DB_PATH), "active_runs": lifecycle.active_runs()}
 
 
 @app.post("/lifecycle/ping")
@@ -93,6 +94,12 @@ def create_project(body: NewProject):
          " VALUES(?,?,?,?,?,?,?,?,?,?)",
          (pid, name, body.description.strip(), body.hours, 0, provider, "new",
           json.dumps(body.params), db.now(), db.now()))
+    timers.ensure_project_timer(
+        pid, body.hours,
+        owner_name=str(body.params.get("owner_name") or ""),
+        pin=bool(body.params.get("pin_timer")),
+        start=bool(body.params.get("start_timer")),
+    )
     return {"id": pid}
 
 
@@ -221,6 +228,8 @@ def _state(pid: str) -> dict:
         "sources": [{"id": e["id"], "kind": e["kind"], "title": e["title"], "body": e["body"][:300]}
                     for e in evidence.items(pid, ["idea", "text"]) if e["meta"].get("origin") == "sources"],
         "active_run": {"id": active.id, "stage": active.stage} if active else None,
+        "timer": timers.ensure_project_timer(pid, p.get("hours") or 24),
+        "stream": streams.link_for(pid),
     }
 
 
@@ -233,7 +242,8 @@ def get_project(pid: str):
 def delete_project(pid: str):
     for t in ("research_items", "council_notes", "plan_versions", "chat_messages", "runs",
               "brainstorm_concepts", "brainstorm_meta", "evidence", "challenge_history", "research_reports",
-              "checkpoints", "research_dismissed", "council_decisions", "build_tasks", "build_reports", "plan_comments"):
+              "checkpoints", "research_dismissed", "council_decisions", "build_tasks", "build_reports", "plan_comments",
+              "plan_shares", "imported_notes"):
         db.x(f"DELETE FROM {t} WHERE project_id=?", (pid,))
     db.x("DELETE FROM projects WHERE id=?", (pid,))
     return {"ok": True}
@@ -243,6 +253,7 @@ def _start(pid: str, stage: str, fn):
     p = pipeline.project_row(pid) if _exists(pid) else None
     if not p:
         raise HTTPException(404, "Project not found")
+    streams.require_modifier(pid)
     if runs.active_for(pid):
         raise HTTPException(409, "Something is already running for this project.")
     prov = providers.get(p["provider"])
@@ -261,11 +272,12 @@ def _exists(pid: str) -> bool:
 
 class ResearchBody(BaseModel):
     refresh: bool = False
+    note_ids: list[str] = []
 
 
 @app.post("/projects/{pid}/research")
 def start_research(pid: str, body: ResearchBody = ResearchBody()):
-    return _start(pid, "research", lambda run: pipeline.run_research(run, refresh=body.refresh))
+    return _start(pid, "research", lambda run: pipeline.run_research(run, refresh=body.refresh, note_ids=body.note_ids))
 
 
 class Selection(BaseModel):
@@ -278,6 +290,7 @@ def set_selection(pid: str, body: Selection):
     """Choose which researched projects the council gets to see."""
     if not _exists(pid):
         raise HTTPException(404, "Project not found")
+    streams.require_modifier(pid)
     if body.repos is None:
         db.x("UPDATE research_items SET selected=? WHERE project_id=?", (int(body.selected), pid))
     else:
@@ -298,6 +311,7 @@ def edit_brief(pid: str, body: BriefPatch):
     """Edit the description and the other Describe settings at any time."""
     if not _exists(pid):
         raise HTTPException(404, "Project not found")
+    streams.require_modifier(pid)
     if runs.active_for(pid):
         raise HTTPException(409, "Wait for the current step to finish before switching.")
     sets: dict = {}
@@ -313,6 +327,13 @@ def edit_brief(pid: str, body: BriefPatch):
         cols = ", ".join(f"{k}=?" for k in sets)
         db.x(f"UPDATE projects SET {cols}, brief_updated_at=?, updated_at=? WHERE id=?",
              (*sets.values(), db.now(), db.now(), pid))
+    pr = body.params if isinstance(body.params, dict) else {}
+    timers.update_project_timer(
+        pid,
+        target_hours=float(sets["hours"]) if "hours" in sets else None,
+        owner_name=str(pr["owner_name"]) if "owner_name" in pr else None,
+        pin=bool(pr["pin_timer"]) if "pin_timer" in pr else None,
+    )
     return _state(pid)
 
 
@@ -327,11 +348,12 @@ def analyse_repo(pid: str, body: AnalyseBody):
 
 class CouncilBody(BaseModel):
     use_idea: bool = False
+    note_ids: list[str] = []
 
 
 @app.post("/projects/{pid}/council")
 def start_council(pid: str, body: CouncilBody = CouncilBody()):
-    return _start(pid, "council", lambda run: pipeline.run_council(run, use_idea=body.use_idea))
+    return _start(pid, "council", lambda run: pipeline.run_council(run, use_idea=body.use_idea, note_ids=body.note_ids))
 
 
 class BrainstormBody(BaseModel):
@@ -340,6 +362,7 @@ class BrainstormBody(BaseModel):
     budget: str = "balanced"
     web: bool = True
     round2: bool = False
+    note_ids: list[str] = []
 
 
 @app.post("/projects/{pid}/brainstorm")
@@ -361,7 +384,7 @@ def start_brainstorm(pid: str, body: BrainstormBody):
     elif not brainstorm.get_meta(pid).get("can_round2"):
         raise HTTPException(400, "Round 2 is not available for this brainstorm.")
     return _start(pid, "brainstorm", lambda run: brainstorm.run_brainstorm(
-        run, budget=body.budget, round2=body.round2, web=body.web))
+        run, budget=body.budget, round2=body.round2, web=body.web, note_ids=body.note_ids))
 
 
 class ConceptPatch(BaseModel):
@@ -506,6 +529,7 @@ def use_brainstorm_idea(pid: str):
 class Chat(BaseModel):
     message: str
     comment_ids: list[int] = []  # plan comments sent along with this prompt (they are resolved when the plan changes)
+    note_ids: list[str] = []    # selected team stage notes sent along with this prompt
 
 
 def _optimize_call(pid: str, fn, *args):
@@ -535,10 +559,11 @@ def optimize_chat(pid: str, body: Chat):
 def plan_chat(pid: str, body: Chat):
     if not _exists(pid):
         raise HTTPException(404, "Project not found")
+    streams.require_modifier(pid)
     if runs.active_for(pid):
         raise HTTPException(409, "Something is already running for this project.")
     try:
-        return pipeline.plan_chat(pid, body.message, comment_ids=body.comment_ids)
+        return pipeline.plan_chat(pid, body.message, comment_ids=body.comment_ids, note_ids=body.note_ids)
     except pipeline.PlanBusy as e:
         raise HTTPException(409, str(e))
     except Cancelled:
@@ -596,6 +621,43 @@ def edit_comment(pid: str, cid: int, body: CommentPatch):
 def remove_comment(pid: str, cid: int):
     comments.delete(pid, cid)
     return {"comments": comments.list_comments(pid)}
+
+
+class ShareBody(BaseModel):
+    workspace_id: str
+    version: Optional[int] = None
+
+
+def _relay(call):
+    """Run a planshare call and turn its errors into HTTP errors."""
+    try:
+        return call()
+    except KeyError:
+        raise HTTPException(404, "Project not found")
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except remote.RemoteError as e:
+        raise HTTPException(e.status, e.detail)
+
+
+@app.post("/projects/{pid}/plan/share")
+def share_plan(pid: str, body: ShareBody):
+    """Publish a frozen copy of one plan version to a workspace so its members can read it and add notes."""
+    return _relay(lambda: planshare.share(pid, body.workspace_id, body.version))
+
+
+@app.get("/projects/{pid}/plan/shares")
+def plan_shares(pid: str):
+    if not _exists(pid):
+        raise HTTPException(404, "Project not found")
+    return _relay(lambda: planshare.list_shares(pid))
+
+
+@app.post("/projects/{pid}/plan/shares/import-notes")
+def import_team_notes(pid: str):
+    """Bring the team's notes into this plan's comments (one-way: later edits on the server do not change them)."""
+    out = _relay(lambda: planshare.import_notes(pid))
+    return {**out, "comments": comments.list_comments(pid)}
 
 
 @app.post("/projects/{pid}/plan/comments/apply")
@@ -694,6 +756,9 @@ def unfreeze_plan(pid: str):
 
 @app.post("/projects/{pid}/approve")
 def approve(pid: str, body: ApproveBody = ApproveBody()):
+    if not _exists(pid):
+        raise HTTPException(404, "Project not found")
+    streams.require_modifier(pid)
     try:
         return pipeline.approve(pid, force=body.force)
     except ValueError as e:
@@ -764,20 +829,35 @@ def _provider_info(p: providers.Provider, refresh: bool = False) -> dict:
             **p.extra()}
 
 
+PROVIDERS_WAIT = 1.5  # seconds /providers waits for slow checks before answering with "checking" placeholders
+
+
+def _placeholder(p: providers.Provider) -> dict:
+    """A provider whose check has not finished: every field a screen reads is present, and `checking` marks it as not ready
+    (the app removes these in one place, so no screen shows or selects one)."""
+    return {"id": p.id, "label": p.label, "kind": getattr(p, "kind", "cli"), "checking": True, "installed": False,
+            "version": None, "compatible": True, "missing_flags": [], "path": None, "auth": {"logged_in": False},
+            "usage": {"confidence": "unavailable", "unit": "", "used": None, "limit": None, "resets_at": None,
+                      "label": "Usage unavailable", "read_at": None},
+            "check": None}
+
+
+_provider_checks = providercheck.ProviderChecks(lambda p: _provider_info(p), _placeholder)  # one check per provider at a time
+
+
 @app.get("/providers")
 def list_providers():
-    from concurrent.futures import ThreadPoolExecutor
-    items = list(providers.PROVIDERS.values())
-    with ThreadPoolExecutor(max_workers=min(8, len(items) or 1)) as ex:  # each check may wait on a CLI or a network call
-        return list(ex.map(_provider_info, items))
+    return _provider_checks.collect(list(providers.PROVIDERS.values()), PROVIDERS_WAIT)
 
 
 @app.post("/providers/{pid}/refresh")
 def refresh_provider(pid: str):
     try:
-        return _provider_info(providers.get(pid), refresh=True)
+        info = _provider_info(providers.get(pid), refresh=True)
     except KeyError:
         raise HTTPException(404, "Unknown provider")
+    _provider_checks.forget(pid)
+    return info
 
 
 @app.get("/providers/{pid}/models")
@@ -876,6 +956,21 @@ def put_settings(values: dict = Body(...)):
     return db.set_settings(values)
 
 
+@app.get("/projects/{pid}/folder-stats")
+def get_project_folder_stats(pid: str):
+    return monitor.scan_project_folder(pid)
+
+
+@app.post("/projects/{pid}/recommend")
+def post_project_recommend(pid: str, payload: dict = Body(default={})):
+    try:
+        return monitor.recommend_next_steps(pid, payload)
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+    except Exception as e:
+        raise HTTPException(502, str(e))
+
+
 @app.put("/settings/github-token")
 def put_token(body: dict = Body(...)):
     ok = research.set_token((body.get("token") or "").strip())
@@ -943,6 +1038,167 @@ def delete_all(confirm: bool = False):
         raise HTTPException(400, "Confirm to delete all projects.")
     for t in ("research_items", "council_notes", "plan_versions", "chat_messages", "runs",
               "brainstorm_concepts", "brainstorm_meta", "evidence", "challenge_history", "research_reports",
-              "checkpoints", "research_dismissed", "council_decisions", "build_tasks", "build_reports", "plan_comments", "projects"):
+              "checkpoints", "research_dismissed", "council_decisions", "build_tasks", "build_reports", "plan_comments",
+              "plan_shares", "imported_notes", "project_timers", "projects"):
         db.x(f"DELETE FROM {t}")
     return {"ok": True}
+
+
+# ----------------------------------------------------------------- timers & dashboard
+class HackathonTimerBody(BaseModel):
+    title: Optional[str] = None
+    total_hours: Optional[float] = None
+    action: Optional[str] = None
+
+
+class ProjectTimerBody(BaseModel):
+    action: Optional[str] = None
+    owner_name: Optional[str] = None
+    target_hours: Optional[float] = None
+    pin: Optional[bool] = None
+
+
+class ColleagueTimerBody(BaseModel):
+    member_id: str
+    project_id: str
+    room: str = ""
+    owner_name: str
+    project_name: str
+    target_seconds: int = 0
+    elapsed_seconds: float = 0
+    started_at: Optional[float] = None
+    status: str = "idle"
+    stage: str = "new"
+    progress_pct: int = 0
+
+
+@app.get("/timers")
+def get_timers():
+    d = timers.dashboard_state()
+    return {"hackathon": d["hackathon"], "pinned": d["pinned"]}
+
+
+@app.put("/timers/hackathon")
+def put_hackathon_timer(body: HackathonTimerBody):
+    return {"hackathon": timers.update_hackathon_timer(title=body.title, total_hours=body.total_hours, action=body.action)}
+
+
+@app.post("/projects/{pid}/timer")
+def post_project_timer(pid: str, body: ProjectTimerBody):
+    if not _exists(pid):
+        raise HTTPException(404, "Project not found")
+    return {"timer": timers.update_project_timer(pid, action=body.action, owner_name=body.owner_name,
+                                                 target_hours=body.target_hours, pin=body.pin)}
+
+
+@app.post("/timers/colleagues")
+def post_colleague_timer(body: ColleagueTimerBody):
+    timers.upsert_colleague_timer(body.model_dump())
+    return {"ok": True}
+
+
+@app.get("/dashboard")
+def get_dashboard():
+    return timers.dashboard_state()
+
+
+# ----------------------------------------------------------------- shared streams & modifier governance
+class StreamPromoteBody(BaseModel):
+    workspace_id: str
+
+
+class StreamPushBody(BaseModel):
+    stage: str = "update"
+    summary: str = ""
+
+
+class StreamPullBody(BaseModel):
+    stream_id: Optional[str] = None
+
+
+class StreamModifierBody(BaseModel):
+    modifier_user_id: str
+
+
+class StreamRoleBody(BaseModel):
+    user_id: str
+    role: str
+
+
+class StageNoteCreateBody(BaseModel):
+    stage: str
+    target_ref: str = ""
+    text: str
+
+
+@app.get("/projects/{pid}/stream")
+def get_project_stream(pid: str):
+    if not _exists(pid):
+        raise HTTPException(404, "Project not found")
+    return _relay(lambda: streams.get_stream_state(pid))
+
+
+@app.post("/projects/{pid}/stream/promote")
+def promote_project_stream(pid: str, body: StreamPromoteBody):
+    if not _exists(pid):
+        raise HTTPException(404, "Project not found")
+    return _relay(lambda: streams.promote(pid, body.workspace_id))
+
+
+@app.post("/projects/{pid}/stream/push")
+def push_project_stream(pid: str, body: StreamPushBody = StreamPushBody()):
+    if not _exists(pid):
+        raise HTTPException(404, "Project not found")
+    return _relay(lambda: streams.push(pid, body.stage, body.summary))
+
+
+@app.post("/projects/{pid}/stream/pull")
+def pull_project_stream(pid: str, body: StreamPullBody = StreamPullBody()):
+    if not _exists(pid):
+        raise HTTPException(404, "Project not found")
+    st = _relay(lambda: streams.pull(pid, body.stream_id))
+    return {"stream": st, "state": _state(pid)}
+
+
+@app.post("/projects/{pid}/stream/modifier")
+def set_project_modifier(pid: str, body: StreamModifierBody):
+    if not _exists(pid):
+        raise HTTPException(404, "Project not found")
+    return _relay(lambda: streams.handoff_modifier(pid, body.modifier_user_id))
+
+
+@app.put("/projects/{pid}/stream/roles")
+def set_project_role(pid: str, body: StreamRoleBody):
+    if not _exists(pid):
+        raise HTTPException(404, "Project not found")
+    lk = streams.link_for(pid)
+    if not lk:
+        raise HTTPException(400, "Project is not shared to a team stream")
+    return _relay(lambda: streams._ok(remote.request("PUT", f"/team/streams/{lk['stream_id']}/roles",
+                                                     json_body={"user_id": body.user_id, "role": body.role})))
+
+
+@app.post("/projects/{pid}/stream/notes")
+def add_project_stage_note(pid: str, body: StageNoteCreateBody):
+    if not _exists(pid):
+        raise HTTPException(404, "Project not found")
+    return _relay(lambda: streams.send_stage_note(pid, body.stage, body.target_ref, body.text))
+
+
+@app.get("/projects/{pid}/stream/diff")
+def diff_project_stream(pid: str, from_ver: int, to_ver: int):
+    lk = streams.link_for(pid)
+    if not lk:
+        raise HTTPException(400, "Project is not shared to a team stream")
+    return _relay(lambda: streams._ok(remote.request("GET", f"/team/streams/{lk['stream_id']}/diff?from_ver={from_ver}&to_ver={to_ver}")))
+
+
+@app.post("/projects/{pid}/stream/rollback")
+def rollback_project_stream(pid: str, target_version: int):
+    lk = streams.link_for(pid)
+    if not lk:
+        raise HTTPException(400, "Project is not shared to a team stream")
+    streams.require_modifier(pid)
+    _relay(lambda: streams._ok(remote.request("POST", f"/team/streams/{lk['stream_id']}/rollback?target_version={target_version}")))
+    st = _relay(lambda: streams.pull(pid, lk["stream_id"]))
+    return {"stream": st, "state": _state(pid)}

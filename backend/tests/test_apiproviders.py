@@ -354,11 +354,21 @@ def test_custom_providers_can_be_added_used_and_removed(server, monkeypatch):
         c.delete(f"/api-providers/{again['id']}", headers=AUTH)
 
 
+def providers_when_ready(c, timeout=90):
+    """/providers answers within about 1.5 s with "checking" placeholders for slow checks; wait until all are real."""
+    end = time.time() + timeout
+    while True:
+        items = c.get("/providers", headers=AUTH).json()
+        if not any(p.get("checking") for p in items) or time.time() > end:
+            return items
+        time.sleep(0.5)
+
+
 def test_provider_list_describes_every_kind_for_the_ui():
     apiproviders.save_config({"overrides": {}, "custom": []})
     apiproviders.install()
     with TestClient(app) as c:
-        info = {p["id"]: p for p in c.get("/providers", headers=AUTH).json()}
+        info = {p["id"]: p for p in providers_when_ready(c)}
         assert info["claude"]["tiered"] is True and info["claude"]["kind"] == "cli" and "fast" in info["claude"]["defaults"]
         assert info["opencode"]["tiered"] is False and "single" in info["opencode"]["defaults"]
         assert info["deepseek"]["config"]["key_url"].startswith("https://") and info["deepseek"]["config"]["needs_key"] is True

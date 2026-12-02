@@ -355,7 +355,8 @@ Reply with ONLY JSON: {{"ideas": [{{"from_n": [1], "title": "...", "problem": ".
     return chief.feedback
 
 
-def run_brainstorm(run: Run, budget: str = "balanced", round2: bool = False, web: bool = True) -> None:
+def run_brainstorm(run: Run, budget: str = "balanced", round2: bool = False, web: bool = True,
+                   note_ids: Optional[list[str]] = None) -> None:
     pid = run.project_id
     project = pipeline.project_row(pid)
     s = db.get_settings()
@@ -388,13 +389,16 @@ def run_brainstorm(run: Run, budget: str = "balanced", round2: bool = False, web
     all_c = list_concepts(pid)
     prev = [c for c in all_c if c["status"] != "rejected"]
     rejected = [c["title"] for c in all_c if c["status"] == "rejected"]
-    feedback = meta.get("feedback", "")
+    feedback = (meta.get("feedback", "") + pipeline._team_notes_block(pid, "council", note_ids)).strip()
     for rnd in rounds:
         feedback = _round(run, prov, project, s, scratch, rnd, cfg, meta, prev, rejected, feedback)
         prev = list_concepts(pid)
         meta.update(round=rnd, feedback=feedback)
     meta["can_round2"] = bool(cfg["manual"]) and rounds[-1] == 1
     _save_meta(pid, meta)
+    if note_ids:
+        from . import streams
+        streams.mark_notes_applied(pid, note_ids)
 
 
 # ------------------------------------------------- picking and editing ideas

@@ -102,7 +102,9 @@ def ensure_graph(run: Run, prov, project: dict, plan: Plan, scratch: str) -> lis
     if rows:
         return rows
     run.emit("stage", stage="generate", text="Planning the build tasks")
-    prompt = f"""Split the build of this approved specification into 4 to 10 small tasks that a coding agent builds one after
+    eco = bool(db.get_settings().get("token_saver"))
+    task_range = "2 to 4 cohesive tasks" if eco else "4 to 10 small tasks"
+    prompt = f"""Split the build of this approved specification into {task_range} that a coding agent builds one after
 another, each in a single pass. {pipeline._brief_text(project)}
 
 SPECIFICATION (JSON):
@@ -297,7 +299,8 @@ def verify(run: Run, prov, project: dict, s: dict, root: Path, plan: Plan, *, re
         _save_report(pid, version, report)
         return report
 
-    max_attempts = int(s.get("build_repair_attempts", 3)) if repair else 0
+    raw_attempts = int(s.get("build_repair_attempts", 3))
+    max_attempts = (min(raw_attempts, 1) if s.get("token_saver") else raw_attempts) if repair else 0
     key = run.id
 
     def run_one(phase: str) -> dict:

@@ -58,6 +58,60 @@ def test_settings_roundtrip_ignores_unknown_keys():
     assert out["max_queries"] == 3 and "evil" not in out
 
 
+def test_onboarding_settings_roundtrip():
+    db.init()
+    out = db.set_settings({
+        "onboarding_done": True,
+        "profile_pseudo": "iyed",
+        "profile_avatar": "preset:rocket",
+        "engineering_field": "Full-stack",
+        "preferred_stack": ["React", "TypeScript", "FastAPI"],
+        "project_types": ["Hackathon MVP"],
+        "notifications_enabled": False,
+    })
+    assert out["onboarding_done"] is True
+    assert out["profile_pseudo"] == "iyed"
+    assert out["preferred_stack"] == ["React", "TypeScript", "FastAPI"]
+    assert out["notifications_enabled"] is False
+
+
+def test_monitor_folder_stats_and_activity(tmp_path):
+    from app import monitor
+    db.init()
+    (tmp_path / "app.py").write_text("print('hi')", encoding="utf-8")
+    db.x("INSERT INTO projects(id, name, description, status, provider, build_dir, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?)",
+         ("p-mon", "Demo", "Build a demo", "building", "claude", str(tmp_path), 1.0, 2.0))
+    stats = monitor.scan_project_folder("p-mon")
+    assert stats["exists"] is True and stats["file_count"] == 1 and "app.py" in stats["recent_files"]
+    act = monitor.build_local_activity()
+    assert act["session_name"] == "Demo" and act["provider"] == "claude"
+
+
+def test_monitor_recommend_unpacks_tuples_and_applies_guards(monkeypatch, tmp_path):
+    from app import monitor, providers
+    db.init()
+    db.x("INSERT INTO projects(id, name, description, status, provider, build_dir, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?)",
+         ("p-rec", "Farm", "Help small farms", "new", "claude", str(tmp_path), 1.0, 2.0))
+    class FakeProv:
+        def stream(self, *a, **kw):
+            yield ("delta", "1. Build MVP. ")
+            yield ("final", "1. Build MVP. Avoid rm -rf /.")
+    monkeypatch.setattr(providers, "get", lambda _pid: FakeProv())
+    res = monitor.recommend_next_steps("p-rec", {"time_left": "24:00:00", "guards": ["no_destructive_cmds"]})
+    assert "Build MVP" in res["recommendation"] and "rm -rf" not in res["recommendation"]
+
+
+def test_token_saver_tier_routing():
+    from app import pipeline
+    db.init()
+    db.set_settings({"token_saver": True})
+    assert pipeline.tier_for("synthesis") == "fast"
+    assert pipeline.tier_for("tasks") == "fast"
+    db.set_settings({"token_saver": False})
+    assert pipeline.tier_for("synthesis") == "strong"
+    assert pipeline.tier_for("tasks") == "strong"
+
+
 def test_path_guard_flags_escape(tmp_path):
     root = tmp_path / "build"
     root.mkdir()

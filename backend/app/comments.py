@@ -26,7 +26,8 @@ def list_comments(pid: str) -> list[dict]:
                 " WHERE project_id=? ORDER BY id", (pid,))
 
 
-def create(pid: str, path: str, quote: str, text: str) -> dict:
+def create(pid: str, path: str, quote: str, text: str, also: Optional[list[tuple[str, tuple]]] = None) -> dict:
+    """Add an open comment. `also` are extra statements run in the same transaction (all saved, or none)."""
     text, quote, path = (text or "").strip(), (quote or "").strip(), (path or "").strip()
     if not text:
         raise ValueError("Write the comment first.")
@@ -40,8 +41,18 @@ def create(pid: str, path: str, quote: str, text: str) -> dict:
         raise ValueError("There is no plan yet. Run the council first.")
     if db.one("SELECT COUNT(*) AS n FROM plan_comments WHERE project_id=? AND status='open'", (pid,))["n"] >= MAX_OPEN:
         raise ValueError("There are too many open comments. Apply or delete some first.")
-    cid = db.x("INSERT INTO plan_comments(project_id,version,path,section,quote,text,status,created_at) VALUES(?,?,?,?,?,?,'open',?)",
-               (pid, cur["version"], path, _section(path), quote[:600], text[:2000], db.now()))
+    c = db.conn()
+    try:
+        cid = c.execute("INSERT INTO plan_comments(project_id,version,path,section,quote,text,status,created_at) VALUES(?,?,?,?,?,?,'open',?)",
+                        (pid, cur["version"], path, _section(path), quote[:600], text[:2000], db.now())).lastrowid
+        for sql, params in also or []:
+            c.execute(sql, params)
+        c.commit()
+    except Exception:
+        c.rollback()
+        raise
+    finally:
+        c.close()
     return db.one("SELECT * FROM plan_comments WHERE id=?", (cid,))
 
 

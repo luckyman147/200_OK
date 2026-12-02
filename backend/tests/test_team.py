@@ -11,6 +11,8 @@ from fastapi import HTTPException
 from app.team import auth, service
 from app.team.service import TeamError
 
+from .fakes import FakeHttp
+
 PK = "A" * 44
 
 
@@ -170,7 +172,7 @@ def _client(monkeypatch, status, payload):
 
 def test_login_returns_session_without_leaking_keys(monkeypatch):
     c, seen = _client(monkeypatch, 200, {"access_token": "AT", "refresh_token": "RT", "expires_in": 3600,
-                                         "user": {"id": "u1", "email": "a@x.io"}})
+                                         "user": {"id": "11111111-1111-4111-8111-111111111111", "email": "a@x.io"}})
     r = c.post("/auth/login", json={"email": "a@x.io", "password": "password123"})
     assert r.status_code == 200 and r.json()["access_token"] == "AT"
     assert seen["params"] == {"grant_type": "password"} and seen["headers"]["apikey"] == "sb_publishable_test"
@@ -192,7 +194,7 @@ def test_signup_with_email_confirmation_on(monkeypatch):
 
 # ---- local backend -> remote team server -----------------------------------------------------------------
 
-def test_local_backend_signs_in_remotely_and_forwards(monkeypatch):
+def test_local_backend_signs_in_remotely_and_forwards(monkeypatch, home):
     import httpx
     from fastapi.testclient import TestClient
     from app import remote
@@ -209,15 +211,14 @@ def test_local_backend_signs_in_remotely_and_forwards(monkeypatch):
     def fake_post(url, json=None, timeout=None):
         calls.append(("POST", url))
         return httpx.Response(200, json={"access_token": "AT", "refresh_token": "RT", "expires_in": 3600,
-                                         "user": {"id": "u1", "email": "a@x.io"}})
+                                         "user": {"id": "11111111-1111-4111-8111-111111111111", "email": "a@x.io"}})
 
     def fake_request(method, url, json=None, content=None, params=None, timeout=None, headers=None):
         calls.append((method, url, headers["Authorization"]))
         return httpx.Response(200, json=[{"id": "w1"}])
-    monkeypatch.setattr(remote.httpx, "post", fake_post)
-    monkeypatch.setattr(remote.httpx, "request", fake_request)
+    monkeypatch.setattr(remote, "_http", lambda: FakeHttp(request=fake_request, post=fake_post))
     c = TestClient(app, headers={"Authorization": f"Bearer {TOKEN}"})
-    assert c.post("/remote/login", json={"email": "a@x.io", "password": "password123"}).json()["user"]["id"] == "u1"
+    assert c.post("/remote/login", json={"email": "a@x.io", "password": "password123"}).json()["user"]["id"] == "11111111-1111-4111-8111-111111111111"
     assert "AT" not in store[remote.KEYRING_KEY] and "RT" in store[remote.KEYRING_KEY]   # only the refresh token is persisted
     assert c.get("/remote/team/workspaces").json() == [{"id": "w1"}]
     assert calls[-1] == ("GET", "https://api.example.com/team/workspaces", "Bearer AT")
@@ -320,7 +321,8 @@ def test_upload_endpoint_end_to_end(conn, monkeypatch):
     from fastapi.testclient import TestClient
     from app.team import main, storage
     from app.team.auth import current_user
-    from app.team.db import get_conn
+    import contextlib
+    from app.team.db import conn_source, get_conn
     ws, (owner, bob) = _team(conn, "owner", "bob")
     stored = {}
     monkeypatch.setattr(storage, "put", lambda p, d, m: stored.__setitem__(p, d))
@@ -328,6 +330,7 @@ def test_upload_endpoint_end_to_end(conn, monkeypatch):
     who = {"id": owner}
     main.app.dependency_overrides[current_user] = lambda: {"id": who["id"], "email": None}
     main.app.dependency_overrides[get_conn] = lambda: conn
+    main.app.dependency_overrides[conn_source] = lambda: (lambda: contextlib.nullcontext(conn))  # the test's own rolled-back transaction
     try:
         c = TestClient(main.app)
         r = c.post(f"/team/workspaces/{ws}/files?name=Report.pdf", content=b"%PDF-data", headers={"content-type": "application/pdf"})
@@ -367,7 +370,7 @@ def test_device_registration_and_heartbeat(monkeypatch):
         if url.endswith("/heartbeat") and not any(m == "POST" and u == "/team/devices" for m, u, _ in sent):
             return httpx.Response(404, json={"detail": "Unknown device: register it first"})
         return httpx.Response(200, json={"ok": True})
-    monkeypatch.setattr(remote.httpx, "request", fake_request)
+    monkeypatch.setattr(remote, "_http", lambda: FakeHttp(request=fake_request))
     remote.heartbeat()                                              # unknown to the server -> registers it
     assert [(m, u) for m, u, _ in sent] == [("POST", f"/team/devices/{a['fingerprint']}/heartbeat"), ("POST", "/team/devices")]
     assert sent[1][2]["public_key"] == a["public_key"] and "private" not in str(sent[1][2])   # private key never leaves

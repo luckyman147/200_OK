@@ -218,10 +218,11 @@ def create_file(conn, uid: str, workspace_id: str, name: str, size: int, mime: s
 
 
 def _file_row(conn, uid: str, file_id: str):
-    """The file, only if the caller uploaded it or it was shared with them."""
+    """The file, only if the caller uploaded it or it was shared with them, and still belongs to its workspace
+    (leaving or being removed ends access to what was shared there)."""
     row = conn.execute("SELECT f.* FROM files f WHERE f.id=%s AND (f.uploader_id=%s OR EXISTS "
                        "(SELECT 1 FROM shares s WHERE s.file_id=f.id AND s.to_user=%s))", (file_id, uid, uid)).fetchone()
-    if not row:
+    if not row or role_of(conn, uid, str(row["workspace_id"])) is None:
         raise TeamError(404, "File not found")
     return row
 
