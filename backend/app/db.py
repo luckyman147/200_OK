@@ -139,7 +139,8 @@ def conn() -> sqlite3.Connection:
 # Columns added after the first release. Existing databases are upgraded in place.
 MIGRATIONS = {
     "projects": [("params", "TEXT"), ("model_fast", "TEXT"), ("model_strong", "TEXT"), ("brief_updated_at", "REAL"), ("name_custom", "INTEGER DEFAULT 0"),
-                 ("challenge_version", "INTEGER DEFAULT 1"), ("stream_id", "TEXT"), ("synced_version", "INTEGER DEFAULT 0")],
+                 ("challenge_version", "INTEGER DEFAULT 1"), ("stream_id", "TEXT"), ("synced_version", "INTEGER DEFAULT 0"),
+                 ("md_doc_id", "TEXT"), ("md_version", "INTEGER DEFAULT 0")],
     "runs": [("challenge_version", "INTEGER"), ("tokens_in", "INTEGER DEFAULT 0"), ("tokens_out", "INTEGER DEFAULT 0")],
     "council_notes": [("challenge_version", "INTEGER")],
     "plan_versions": [("challenge_version", "INTEGER"), ("frozen", "INTEGER DEFAULT 0"), ("spec_hash", "TEXT"),

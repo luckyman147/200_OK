@@ -15,7 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
-from . import monitor, planshare, remote, streams
+from . import md_sync, monitor, planshare, remote, streams
 from . import apiproviders, brainstorm, build, comments, db, evidence, intel, lifecycle, pipeline, providercheck, providers, research, runs, sandbox, spec, timers
 from .runner import Cancelled
 from .schema import Plan
@@ -1202,3 +1202,34 @@ def rollback_project_stream(pid: str, target_version: int):
     _relay(lambda: streams._ok(remote.request("POST", f"/team/streams/{lk['stream_id']}/rollback?target_version={target_version}")))
     st = _relay(lambda: streams.pull(pid, lk["stream_id"]))
     return {"stream": st, "state": _state(pid)}
+
+
+class MdShareBody(BaseModel):
+    workspace_id: str
+    agent_name: str = "council"
+
+
+class MdPushBody(BaseModel):
+    agent_name: str = "agent"
+    summary: str = "Updated plan"
+
+
+@app.post("/projects/{pid}/md/share")
+def share_project_md(pid: str, body: MdShareBody):
+    if not _exists(pid):
+        raise HTTPException(404, "Project not found")
+    return _relay(lambda: md_sync.share_md(pid, body.workspace_id, body.agent_name))
+
+
+@app.post("/projects/{pid}/md/pull")
+def pull_project_md(pid: str, doc_id: Optional[str] = None):
+    if not _exists(pid):
+        raise HTTPException(404, "Project not found")
+    return _relay(lambda: md_sync.pull_md(pid, doc_id))
+
+
+@app.post("/projects/{pid}/md/push")
+def push_project_md(pid: str, body: MdPushBody = MdPushBody()):
+    if not _exists(pid):
+        raise HTTPException(404, "Project not found")
+    return _relay(lambda: md_sync.push_md(pid, body.agent_name, body.summary))

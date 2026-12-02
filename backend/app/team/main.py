@@ -16,6 +16,7 @@ from urllib.parse import quote
 
 from . import accounts, db, hackathon, http_cache, service, storage
 from .collab_api import router as collab_router
+from .md_api import router as md_router
 from .plans_api import router as plans_router
 from .auth import current_user
 from .db import Conn, conn_source
@@ -202,6 +203,7 @@ app.include_router(router)
 app.include_router(accounts.router)
 app.include_router(plans_router)
 app.include_router(collab_router)
+app.include_router(md_router)
 http_cache.install(app)
 
 
